@@ -1,0 +1,222 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      start_url:
+        description: "Link web app mở khi vào app (để trống = tự lấy từ code iOS)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Tạo project Android (WebView + chess_ai.js)
+        env:
+          INPUT_URL: ${{ github.event.inputs.start_url }}
+        run: |
+          set -e
+          D=android-build
+          P=$D/app/src/main
+
+          # --- Lấy link web: ô nhập tay > link đầu tiên trong code Swift > chess.com ---
+          URL="$INPUT_URL"
+          if [ -z "$URL" ]; then
+            URL=$(grep -ohE 'https?://[^" )]+' ChessWebView.swift HieuGamerApp.swift 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$URL" ]; then
+            URL="https://www.chess.com"
+          fi
+          echo "START_URL = $URL"
+
+          mkdir -p $P/java/com/hieugamer/chessai $P/assets
+          cp chess_ai.js $P/assets/chess_ai.js
+          printf '%s' "$URL" > $P/assets/start_url.txt
+
+          # --- Icon từ icon-1024.png ---
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${pair%%:*}
+            s=${pair##*:}
+            mkdir -p $P/res/mipmap-$d
+            out=$P/res/mipmap-$d/ic_launcher.png
+            convert icon-1024.png -resize ${s}x${s} "$out" 2>/dev/null || cp icon-1024.png "$out"
+          done
+
+          # --- Gradle ---
+          cat > $D/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "HieuGamerChessAI"
+          include(":app")
+          EOF
+
+          cat > $D/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > $D/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > $D/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.hieugamer.chessai'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.hieugamer.chessai'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          # --- Manifest ---
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Hiếu Gamer Chess AI"
+                  android:icon="@mipmap/ic_launcher"
+                  android:hardwareAccelerated="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # --- Activity: WebView + chèn chess_ai.js sau khi trang tải xong ---
+          cat > $P/java/com/hieugamer/chessai/MainActivity.java <<'EOF'
+          package com.hieugamer.chessai;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.nio.charset.StandardCharsets;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private String aiJs = "";
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  aiJs = readAsset("chess_ai.js");
+                  String startUrl = readAsset("start_url.txt").trim();
+
+                  web = new WebView(this);
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setJavaScriptCanOpenWindowsAutomatically(true);
+
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageFinished(final WebView view, String url) {
+                          super.onPageFinished(view, url);
+                          // Chỉ chèn 1 lần cho mỗi lần tải trang
+                          view.evaluateJavascript("window.__hgChessAI===true", value -> {
+                              if (!"true".equals(value)) {
+                                  view.evaluateJavascript("window.__hgChessAI=true;\n" + aiJs, null);
+                              }
+                          });
+                      }
+                  });
+
+                  web.loadUrl(startUrl);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web != null && web.canGoBack()) {
+                      web.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              private String readAsset(String name) {
+                  try (InputStream in = getAssets().open(name);
+                       ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) > 0) {
+                          out.write(buf, 0, n);
+                      }
+                      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK (ký debug, cài được ngay)
+        working-directory: android-build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Đổi tên APK
+        run: cp android-build/app/build/outputs/apk/debug/app-debug.apk HieuGamerChessAI.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HieuGamerChessAI-apk
+          path: HieuGamerChessAI.apk
